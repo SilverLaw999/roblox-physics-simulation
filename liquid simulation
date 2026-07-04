@@ -1,0 +1,134 @@
+local RunService = game:GetService("RunService")
+
+local BottleOrientation = {
+	Vertical = "Vertical",
+	Horizontal = "Horizontal",
+	Inverted = "Inverted"
+}
+
+local LiquidBottle = {}
+LiquidBottle.__index = LiquidBottle
+
+local SLOSH_DAMPING = 0.08
+local SLOSH_SPEED = 18
+local MAX_SLOSH_ANGLE = 40
+local ACCEL_SENSITIVITY = 0.12
+
+local LERP_SPEED = 0.15 
+local ASPECT_RATIO_FIX = 1.2
+
+local BASE_FILL_LEVEL = 0.6
+local HEIGHT_ADJUST_STRENGTH = 0.3 
+
+function LiquidBottle.new(capsule: BasePart, fluid: BasePart)
+	local self = setmetatable({}, LiquidBottle)
+
+	self.Capsule = capsule
+	self.Fluid = fluid
+
+	-- geometry data
+	self.InitialSize = fluid.Size
+	self.InitialLocalPos = capsule.CFrame:PointToObjectSpace(fluid.Position)
+	self.RelativeRotation = capsule.CFrame:ToObjectSpace(fluid.CFrame).Rotation
+
+	-- physics state
+	self.LastPosition = capsule.Position
+	self.Velocity = Vector3.zero
+	self.SmoothedAccel = Vector3.zero
+	self.SloshInertia = Vector3.zero
+	self.TimeCounter = 0
+	self.Orientation = BottleOrientation.Vertical
+	self.FillLevel = BASE_FILL_LEVEL
+
+	self._connection = nil
+
+	return self
+end
+
+function LiquidBottle:Start()
+	self._connection = RunService.RenderStepped:Connect(function(dt)
+		self:_update(dt)
+	end)
+end
+
+function LiquidBottle:_update(dt: number)
+	local capsuleCF = self.Capsule.CFrame
+	local up = capsuleCF.UpVector
+	local worldUp = Vector3.new(0, 1, 0)
+
+	local currentPos = capsuleCF.Position
+	local currentVelocity = (currentPos - self.LastPosition) / dt
+	local rawAccel = (currentVelocity - self.Velocity)
+	self.SmoothedAccel = self.SmoothedAccel:Lerp(rawAccel, 0.25)
+	local acceleration = self.SmoothedAccel
+
+	self.Velocity = currentVelocity
+	self.LastPosition = currentPos
+	self.TimeCounter += dt
+
+	local tiltFactor = 1 - math.abs(up:Dot(worldUp))
+	local surfaceHeightAdjustment = (tiltFactor * HEIGHT_ADJUST_STRENGTH) * (self.FillLevel - 0.5)
+
+	-- update orientation state
+	if tiltFactor < 0.3 then
+		self.Orientation = BottleOrientation.Vertical
+	else
+		self.Orientation = BottleOrientation.Horizontal
+	end
+
+	local verticalSize = self.InitialSize
+	local horizontalSize = Vector3.new(
+		self.InitialSize.Y * ASPECT_RATIO_FIX, -- length of the pool
+		self.InitialSize.X * 0.6,              -- thickness
+		self.InitialSize.Z * 1.1 
+	)
+
+	self.Fluid.Size = self.Fluid.Size:Lerp(verticalSize:Lerp(horizontalSize, tiltFactor), LERP_SPEED)
+
+	local localDown = capsuleCF:VectorToObjectSpace(-worldUp)
+	local volumeDisplacement = localDown * (tiltFactor * (self.Capsule.Size.X * 0.25))
+	local surfaceOffset = Vector3.new(0, surfaceHeightAdjustment, 0)
+
+	local targetLocalPos = self.InitialLocalPos + volumeDisplacement + surfaceOffset
+
+	local sloshX = math.clamp(acceleration.X * ACCEL_SENSITIVITY, -math.rad(MAX_SLOSH_ANGLE), math.rad(MAX_SLOSH_ANGLE))
+	local sloshZ = math.clamp(acceleration.Z * ACCEL_SENSITIVITY, -math.rad(MAX_SLOSH_ANGLE), math.rad(MAX_SLOSH_ANGLE))
+	self.SloshInertia = self.SloshInertia:Lerp(Vector3.new(sloshX, 0, sloshZ), SLOSH_DAMPING)
+
+	-- procedural slosh
+	if self.Velocity.Magnitude > 0.1 then
+		local wobble = math.sin(self.TimeCounter * SLOSH_SPEED) * math.min(self.Velocity.Magnitude * 0.005, 0.04)
+		local limit = math.rad(MAX_SLOSH_ANGLE)
+		self.SloshInertia = Vector3.new(
+			math.clamp(self.SloshInertia.X + wobble, -limit, limit),
+			0,
+			math.clamp(self.SloshInertia.Z + wobble, -limit, limit)
+		)
+	end
+
+	-- final CFrame construction
+	local targetWorldPos = capsuleCF:PointToWorldSpace(targetLocalPos)
+
+	-- then apply slosh
+	local sloshRotation = CFrame.Angles(self.SloshInertia.X, 0, self.SloshInertia.Z)
+	local xAxis = capsuleCF.UpVector
+	local yAxis = worldUp - worldUp:Dot(xAxis) * xAxis
+	if yAxis.Magnitude < 0.01 then
+		yAxis = capsuleCF.RightVector
+	else
+		yAxis = yAxis.Unit
+	end
+	
+	local zAxis = xAxis:Cross(yAxis)
+	local leveledCF = CFrame.fromMatrix(Vector3.zero, xAxis, yAxis, zAxis)
+	self.Fluid.CFrame = CFrame.new(targetWorldPos) * leveledCF * sloshRotation
+end
+
+function LiquidBottle:Stop()
+	if self._connection then
+		self._connection:Disconnect()
+		self._connection = nil
+	end
+end
+
+return LiquidBottle
