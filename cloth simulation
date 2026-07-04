@@ -1,0 +1,172 @@
+local RunService = game:GetService("RunService")
+local WindService = require(game.ReplicatedStorage:WaitForChild("WindService"))
+
+local ClothSystem = {}
+ClothSystem.__index = ClothSystem
+
+local Triangle = {}
+Triangle.__index = Triangle
+
+function Triangle.new(p1, p2, p3, parent)
+	local self = setmetatable({}, Triangle)
+	self.P1, self.P2, self.P3 = p1, p2, p3
+
+	local w1 = Instance.new("WedgePart")
+	local w2 = Instance.new("WedgePart")
+	for _, w in {w1, w2} do
+		w.Anchored = true
+		w.CanCollide = false
+		w.Material = Enum.Material.Fabric
+		w.Color = Color3.fromRGB(160, 160, 160)
+		w.TopSurface = Enum.SurfaceType.Smooth
+		w.BottomSurface = Enum.SurfaceType.Smooth
+		w.Parent = parent
+	end
+	self.W1, self.W2 = w1, w2
+	return self
+end
+
+function Triangle:Update()
+	local a, b, c = self.P1.Position, self.P2.Position, self.P3.Position
+	local ab, ac, bc = b - a, c - a, c - b
+	local abd, acd, bcd = ab.Magnitude, ac.Magnitude, bc.Magnitude
+
+	-- Sort vertices to find the longest side
+	if abd > acd and abd > bcd then
+		c, a = a, c
+	elseif bcd > acd and bcd > abd then
+		a, b = b, a
+	end
+
+	ab, ac, bc = b - a, c - a, c - b
+	local right = ac:Cross(ab).Unit
+	local up = ac.Unit
+	local back = up:Cross(right).Unit
+
+	local height = math.abs(ab:Dot(back))
+	self.W1.Size = Vector3.new(0.05, height, math.abs(ab:Dot(up)))
+	self.W1.CFrame = CFrame.fromMatrix(a + ab/2, right, up, back)
+	self.W2.Size = Vector3.new(0.05, height, math.abs(bc:Dot(up)))
+	self.W2.CFrame = CFrame.fromMatrix(c - bc/2, right, -up, back)
+end
+
+function ClothSystem.new(anchorPart: BasePart, width: number, height: number, spacing: number)
+	local self = setmetatable({}, ClothSystem)
+
+	self.AnchorPart = anchorPart
+	self.Width = width
+	self.Height = height
+	self.Spacing = spacing
+
+	self.Points = {}
+	self.Constraints = {}
+	self.Triangles = {}
+
+	self.Gravity = Vector3.new(0, -35, 0)
+	self.Drag = 0.98
+	self.Iterations = 3
+
+	self.Folder = Instance.new("Folder")
+	self.Folder.Name = "ClothGeometry"
+	self.Folder.Parent = workspace
+
+	-- create physics points
+	for y = 0, height - 1 do
+		self.Points[y] = {}
+		for x = 0, width - 1 do
+			local pos = anchorPart.CFrame:PointToWorldSpace(Vector3.new(x * spacing, -y * spacing, 0))
+			self.Points[y][x] = {
+				Position = pos,
+				OldPosition = pos,
+				Anchored = (y == 0)
+			}
+		end
+	end
+
+	-- Create constraints & triangle renderers
+	for y = 0, height - 2 do
+		for x = 0, width - 2 do
+			local p1, p2 = self.Points[y][x], self.Points[y][x+1]
+			local p3, p4 = self.Points[y+1][x], self.Points[y+1][x+1]
+
+			-- create two triangles for every grid square
+			table.insert(self.Triangles, Triangle.new(p1, p2, p3, self.Folder))
+			table.insert(self.Triangles, Triangle.new(p2, p4, p3, self.Folder))
+
+			-- physics Sticks
+			table.insert(self.Constraints, {p1, p2, spacing})
+			table.insert(self.Constraints, {p1, p3, spacing})
+			
+			-- diagnols
+			local diagonalDistance = spacing * math.sqrt(2)
+
+			table.insert(self.Constraints, {p1, p4, diagonalDistance})
+			table.insert(self.Constraints, {p2, p3, diagonalDistance})
+		end
+	end
+	
+	-- edge constraints
+	for y = 0, height - 2 do
+		local p1 = self.Points[y][width - 1]
+		local p2 = self.Points[y + 1][width - 1]
+		table.insert(self.Constraints, {p1, p2, spacing})
+	end
+	for x = 0, width - 2 do
+		local p1 = self.Points[height - 1][x]
+		local p2 = self.Points[height - 1][x + 1]
+		table.insert(self.Constraints, {p1, p2, spacing})
+	end
+
+	return self
+end
+
+function ClothSystem:Start()
+	RunService.RenderStepped:Connect(function(dt)
+		self:_update(math.min(dt, 0.033))
+	end)
+end
+
+function ClothSystem:_update(dt: number)
+	-- update top row anchors
+	local anchorCF = self.AnchorPart.CFrame
+	for x, p in pairs(self.Points[0]) do
+		p.Position = anchorCF:PointToWorldSpace(Vector3.new(x * self.Spacing, 0, 0))
+	end
+
+	-- verlet integration
+	for y = 0, self.Height - 1 do
+		for x = 0, self.Width - 1 do
+			local p = self.Points[y][x]
+			if not p.Anchored then
+				local wind = WindService.GetForce(p.Position)
+				local vel = (p.Position - p.OldPosition) * self.Drag
+				p.OldPosition = p.Position
+				p.Position = p.Position + vel + (self.Gravity + wind) * (dt * dt)
+
+				-- floor collision
+				if p.Position.Y < 0.1 then p.Position = Vector3.new(p.Position.X, 0.1, p.Position.Z) end
+			end
+		end
+	end
+
+	-- constraint solver
+	for i = 1, self.Iterations do
+		for _, c in ipairs(self.Constraints) do
+			local p1, p2, dist = c[1], c[2], c[3]
+			local diff = p1.Position - p2.Position
+			local mag = diff.Magnitude
+			if mag > 0 then
+				local offset = diff * ((dist - mag) / mag / 2)
+				if not p1.Anchored then p1.Position += offset end
+				if not p2.Anchored then p2.Position -= offset end
+			end
+		end
+	end
+
+	-- and finally render surface
+	for _, t in ipairs(self.Triangles) do
+		t:Update()
+	end
+end
+
+return ClothSystem
